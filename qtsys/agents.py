@@ -231,6 +231,21 @@ class AgentDaemon:
                     self._save_report("daily_wrap", txt)
                     return "WRAP filed -> reports/; " + txt.splitlines()[1]
                 return "wrap: journal empty — no live/paper trades logged yet"
+            if agent.name == "Report Writer" and self._due("learning_report", 24):
+                # nightly learning pass: score strategies vs their certified
+                # edge, promote/demote, tune exits, score agent critiques — all
+                # deterministic; the daily plan reads the results next morning.
+                from . import learning
+                store = learning.LearningStore()
+                card = learning.strategy_scorecard()
+                changes = learning.evaluate_promotions(store, card)
+                learning.exit_quality(store)
+                learning.agent_scorecard(store)
+                txt = learning.nightly_report(store)
+                self._save_report("learning_report", txt)
+                head = (f"{len(changes)} promote/demote/restore decision(s)"
+                        if changes else "no state changes")
+                return f"LEARNING REPORT filed -> reports/; {head}"
             if agent.name == "Ops Triage" and self._due("data_fresh", 6):
                 from .data import REAL_SOURCES, load_real
                 import pandas as pd

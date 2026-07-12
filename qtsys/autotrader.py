@@ -65,7 +65,12 @@ class AutoTrader:
                     "ALTER TABLE managed ADD COLUMN kind TEXT DEFAULT 'equity'",
                     "ALTER TABLE managed ADD COLUMN legs TEXT",
                     "ALTER TABLE managed ADD COLUMN expiration TEXT",
-                    "ALTER TABLE managed ADD COLUMN strategy TEXT"):
+                    "ALTER TABLE managed ADD COLUMN strategy TEXT",
+                    # learning: live excursions + actual fill vs planned entry
+                    "ALTER TABLE managed ADD COLUMN mfe REAL",
+                    "ALTER TABLE managed ADD COLUMN mae REAL",
+                    "ALTER TABLE managed ADD COLUMN entry_fill REAL",
+                    "ALTER TABLE managed ADD COLUMN slippage_bps REAL"):
             try:                                   # migrate older databases
                 self.db.execute(mig)
             except Exception:
@@ -458,6 +463,8 @@ class AutoTrader:
             if not px or px != px:
                 continue
             long = p["side"] == "buy"
+            self._update_excursion(p, px, long)       # learning: MFE/MAE track
+            self._resolve_fill(p)                     # learning: real fill once
             hit = ("target" if (px >= p["target"] if long else px <= p["target"])
                    else "stop" if (px <= p["stop"] if long else px >= p["stop"])
                    else None)
@@ -465,6 +472,82 @@ class AutoTrader:
                 if self._close(p, px, hit):
                     closed += 1
         return {"closed": closed, "open": len(self.open_positions())}
+
+    def _update_excursion(self, p: dict, px: float, long: bool) -> None:
+        """Track the best favorable and worst adverse excursion in R-multiples
+        (fraction of the planned stop distance) — the raw material for exit
+        tuning. One UPDATE, and only when a bound actually moves."""
+        try:
+            entry, stop = p.get("entry"), p.get("stop")
+            dist = abs((entry or 0) - (stop or 0))
+            if not dist or entry is None:
+                return
+            fav = (px - entry) if long else (entry - px)
+            adv = -fav
+            mfe_r = max(fav, 0.0) / dist
+            mae_r = max(adv, 0.0) / dist
+            row = self.db.execute("SELECT mfe, mae FROM managed WHERE id=?",
+                                  (p["id"],)).fetchone()
+            cur_mfe = row[0] if row and row[0] is not None else 0.0
+            cur_mae = row[1] if row and row[1] is not None else 0.0
+            new_mfe, new_mae = max(cur_mfe, mfe_r), max(cur_mae, mae_r)
+            if new_mfe > cur_mfe or new_mae > cur_mae:
+                self.db.execute("UPDATE managed SET mfe=?, mae=? WHERE id=?",
+                                (new_mfe, new_mae, p["id"]))
+                self.db.commit()
+        except Exception:
+            pass
+
+    def _resolve_fill(self, p: dict) -> None:
+        """Once per position, capture the ACTUAL fill (managed.entry stores the
+        PLANNED price) and the slippage in bps vs plan. Best-effort — venues
+        without fill lookup simply leave entry_fill NULL."""
+        try:
+            row = self.db.execute("SELECT entry_fill, order_id FROM managed "
+                                  "WHERE id=?", (p["id"],)).fetchone()
+            if not row or row[0] is not None:         # already resolved
+                return
+            oid = row[1]
+            fill = self._lookup_fill(oid) if oid else None
+            planned = p.get("entry")
+            if fill is None or not planned:
+                return
+            long = p["side"] == "buy"
+            # adverse slippage is positive: paying up on a buy, receiving less
+            # on a sell both cost the book
+            slip_bps = ((fill - planned) if long else (planned - fill)) / planned * 1e4
+            self.db.execute("UPDATE managed SET entry_fill=?, slippage_bps=? "
+                            "WHERE id=?", (float(fill), float(slip_bps), p["id"]))
+            self.db.commit()
+        except Exception:
+            pass
+
+    def _lookup_fill(self, order_id: str):
+        """Best-effort average fill price for an order id across the broker's
+        fills/orders surface — tolerant of whatever shape the broker exposes."""
+        for meth, kw in (("get_fills", {}), ("get_order", {"order_id": order_id})):
+            fn = getattr(self.broker, meth, None)
+            if not fn:
+                continue
+            try:
+                res = fn(**kw) if kw else fn()
+            except Exception:
+                continue
+            items = res if isinstance(res, (list, tuple)) else [res]
+            for it in items:
+                oid = (it.get("order_id") if isinstance(it, dict)
+                       else getattr(it, "order_id", None)) or \
+                      (it.get("id") if isinstance(it, dict)
+                       else getattr(it, "id", None))
+                if order_id and oid and str(oid) != str(order_id):
+                    continue
+                px = (it.get("filled_avg_price") or it.get("avg_price")
+                      or it.get("price")) if isinstance(it, dict) else \
+                     (getattr(it, "filled_avg_price", None)
+                      or getattr(it, "avg_price", None))
+                if px:
+                    return float(px)
+        return None
 
     def _monitor_spread(self, p: dict) -> bool:
         """TP/SL/time exit for a managed vertical: value the legs, apply the
@@ -530,14 +613,20 @@ class AutoTrader:
             from .journal import Journal
             base = abs((p.get("entry") or 0) * (p.get("qty") or 0))
             net = (realized / base) if (realized is not None and base) else None
+            # carry the captured live excursions + real slippage into the journal
+            # so the learning scorecard and exit tuner see them
+            row = self.db.execute("SELECT mfe, mae, slippage_bps FROM managed "
+                                  "WHERE id=?", (p["id"],)).fetchone()
+            mfe, mae, slip = (row if row else (None, None, None))
             Journal().log(
                 setup_id=p.get("strategy") or "auto",
                 asset=p["symbol"], side=p["side"], signal_date=p.get("plan_date", ""),
                 regime_trend="AUTO", tier="",
                 entry_px=p.get("entry"), size_units=p.get("qty"),
+                slippage_bps_vs_plan=slip,
                 exit_px=exit_px, net_ret=net, exit_reason=reason,
                 loss_within_plan=str(reason in ("target", "stop", "expiry")),
-                breach_code="NONE",
+                breach_code="NONE", mfe=mfe, mae=mae,
                 note=f"auto-trader {p.get('kind', 'equity')} close")
         except Exception:
             pass
@@ -588,9 +677,16 @@ def _selftest():
          "stop": 194.0, "target": 212.0, "verified": True}]}
     r = at.execute_plan(plan)
     assert r["executed"] == 1 and len(at.open_positions()) == 1, r
-    # price below entry, above stop -> no exit
+    # learning: excursion capture — a dip (above stop) records MAE, a rally
+    # records MFE, both direction-aware, without triggering an exit
+    at.broker.px["AAPL"] = 197.0
+    assert at.monitor()["closed"] == 0
     at.broker.px["AAPL"] = 205.0
     assert at.monitor()["closed"] == 0
+    exc = at.db.execute("SELECT mfe, mae FROM managed WHERE symbol='AAPL' "
+                        "AND status='open'").fetchone()
+    assert exc and exc[0] and exc[0] > 0 and exc[1] and exc[1] > 0, \
+        f"mfe/mae recorded on a live position: {exc}"
     # hit target -> close with positive realized
     at.broker.px["AAPL"] = 213.0
     assert at.monitor()["closed"] == 1 and not at.open_positions()

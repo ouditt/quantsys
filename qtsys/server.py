@@ -1497,6 +1497,15 @@ def _assemble_plan_data() -> dict:
                               "entry": entry}
     except Exception:
         pass
+    # LEARNING FEEDBACK: bounded per-strategy size multipliers, demotions, and
+    # tuned exit params from the live scorecard. Fully optional — an empty
+    # learning.db yields empty dicts, so sizing is unchanged on a fresh install.
+    learn: dict = {"strategy_multiplier": {}, "demoted": {}, "exit_params": {}}
+    try:
+        from . import learning
+        learn = learning.plan_inputs()
+    except Exception:
+        pass
     eq = float(acct.get("equity") or 0)
     # small-account growth mode: floor the per-trade risk in $ so tiny books
     # size positions that can actually move the needle (mirrors the options
@@ -1516,6 +1525,9 @@ def _assemble_plan_data() -> dict:
         "arb_survivors": arb, "fundamental_picks": funds,
         "verified_strategies": verified, "strategy_dsr": strategy_dsr,
         "dsr_threshold": thr, "clusters": clusters,
+        "strategy_multiplier": learn.get("strategy_multiplier", {}),
+        "demoted": learn.get("demoted", {}),
+        "exit_params": learn.get("exit_params", {}),
         "fundamentals": lambda s: __import__("qtsys.intel", fromlist=["fundamentals"])
         .fundamentals(s, _clsname(s) or "Equity"),
         "orderbook": getattr(state["broker"], "crypto_orderbook", None),
@@ -1862,6 +1874,25 @@ def plan_get():
     p = state["planstore"].latest() if state.get("planstore") else None
     return p or {"status": "none", "ideas": [], "critiques": [],
                  "notes": "No plan yet — build one from the morning scan."}
+
+
+@app.get("/api/learning")
+async def learning_get():
+    """Live learning state: per-strategy scorecard vs certified backtest, the
+    promote/demote/exit-tune decision log, tuned exit params, and the agent
+    critique scorecard. All deterministic — no LLM in the sizing/gating math."""
+    def _build():
+        from . import learning
+        store = learning.LearningStore()
+        return {"scorecard": learning.strategy_scorecard(),
+                "decisions": store.decisions(50),
+                "exit_params": store.exit_params(),
+                "agent_scores": store.agent_scores(50)}
+    try:
+        return await asyncio.to_thread(_build)
+    except Exception as e:
+        return {"scorecard": {}, "decisions": [], "exit_params": {},
+                "agent_scores": [], "error": f"{type(e).__name__}: {e}"}
 
 
 @app.post("/api/plan/build")

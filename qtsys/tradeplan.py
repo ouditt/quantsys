@@ -31,15 +31,16 @@ MAX_IDEAS = 8
 
 # ---------------------------------------------------------------- idea sizing
 def _size_idea(idea: dict, equity: float, risk_pct: float,
-               max_notional: float, sym_cap: float | None = None) -> dict:
+               max_notional: float, sym_cap: float | None = None,
+               atr_stop: float = ATR_STOP, r_multiple: float = R_MULTIPLE) -> dict:
     entry, atr = idea.get("entry"), idea.get("atr")
     long = idea["side"] in ("LONG", "buy")
     if not entry or not atr or atr <= 0 or not equity:
         idea.update(stop=None, target=None, qty=0.0, notional=0.0)
         return idea
-    stop = entry - ATR_STOP * atr if long else entry + ATR_STOP * atr
+    stop = entry - atr_stop * atr if long else entry + atr_stop * atr
     dist = abs(entry - stop)
-    target = entry + R_MULTIPLE * dist if long else entry - R_MULTIPLE * dist
+    target = entry + r_multiple * dist if long else entry - r_multiple * dist
     qty = (equity * risk_pct) / dist if dist else 0.0
     # clip (never skip) to BOTH caps: per-order notional and the auto-trader's
     # per-symbol exposure cap — otherwise low-vol names structurally size
@@ -52,7 +53,7 @@ def _size_idea(idea: dict, equity: float, risk_pct: float,
     notional = qty * entry
     idea.update(stop=round(stop, 4), target=round(target, 4),
                 qty=round(qty, 6), notional=round(notional, 2),
-                risk_amt=round(qty * dist, 2), rr=R_MULTIPLE)
+                risk_amt=round(qty * dist, 2), rr=r_multiple)
     return idea
 
 
@@ -150,6 +151,14 @@ def draft(data: dict) -> dict:
     # bought ONCE — a held name only re-trades as an explicit increase/decrease.
     holdings = data.get("holdings", {}) or {}
     holds = []                     # non-executable status (hold / trim / flip)
+    # LEARNING FEEDBACK (bounded): per-strategy size multiplier + tuned exit
+    # params from the live scorecard; a demoted strategy is forced unverified so
+    # the existing DSR gate routes it to the INBOX. All clamped again HERE at the
+    # consumer (invariant 6: producer AND consumer), so learning can never push
+    # sizing outside the hard band even with a corrupt learning.db.
+    strat_mult = data.get("strategy_multiplier", {}) or {}
+    exit_over = data.get("exit_params", {}) or {}
+    demoted = data.get("demoted", {}) or {}
 
     def add(sym, side, strategy, source, rationale, tier="", dsr=None,
             verified=False, rank=99):
@@ -162,16 +171,24 @@ def draft(data: dict) -> dict:
         if not px:
             return
         seen.add(sym)
+        rp = risk_pct * min(max(float(strat_mult.get(strategy, 1.0)), 0.25), 1.5)
+        ex = exit_over.get(strategy) or {}
+        a_stop = min(max(float(ex.get("atr_stop", ATR_STOP)), 1.0), 2.5)
+        r_mult = min(max(float(ex.get("r_multiple", R_MULTIPLE)), 1.5), 3.0)
+        is_demoted = strategy in demoted
         idea = _size_idea(
             {"symbol": sym, "side": side, "strategy": strategy, "source": source,
              "rationale": rationale, "tier": tier, "dsr": dsr,
-             "verified": bool(verified), "rank": rank, "action": "open",
+             # a demoted strategy is treated as unverified — the DSR gate then
+             # half-sizes it and routes it to the INBOX for human approval
+             "verified": bool(verified) and not is_demoted,
+             "demoted": is_demoted, "rank": rank, "action": "open",
              # asset class is explicit so the committee transcript and executor
              # show crypto/equity ideas passing the SAME gate; options are added
              # post-deliberation as a defined-risk expression of a passed idea.
              "asset_class": "Crypto" if "/" in sym else "Equity",
              "entry": round(px, 4), "atr": atr(sym)},
-            equity, risk_pct, maxN, sym_cap)
+            equity, rp, maxN, sym_cap, a_stop, r_mult)
         _reconcile_holding(idea, holdings.get(sym), rank, holds)
         if idea is not None:
             ideas.append(idea)
@@ -242,8 +259,10 @@ def _validation_review(plan, data):
         if idea.get("kind") == "option_structure":
             continue                              # defined-risk structure, not half-sized
         if not idea.get("verified"):
-            notes.append(f"{idea['symbol']}/{idea['strategy']}: not DSR-verified "
-                         "— HALF size, and the auto-trader will NOT touch it "
+            why = ("DEMOTED by the live scorecard (drifting below its certified "
+                   "edge)" if idea.get("demoted") else "not DSR-verified")
+            notes.append(f"{idea['symbol']}/{idea['strategy']}: {why} — HALF "
+                         "size, and the auto-trader will NOT touch it "
                          "(routes to the INBOX for human approval)")
             idea["qty"] = round(idea["qty"] * 0.5, 6)
             idea["notional"] = round(idea["notional"] * 0.5, 2)
@@ -466,6 +485,32 @@ def _selftest():
     # the floor never exceeds the 8% blow-up guard
     pt2 = draft(dict(tiny, equity=100.0))                  # $10/$100 = 10% -> 8%
     assert pt2["risk_pct"] == 0.08, pt2["risk_pct"]
+
+    # ---- learning feedback: bounded size multiplier + demotion ----
+    # (uncapped notional so the multiplier shows through risk_amt cleanly)
+    ldata = dict(data, max_order_notional=10_000_000)
+    base_aapl = next(i for i in draft(ldata)["ideas"] if i["symbol"] == "AAPL")
+    boosted = draft(dict(ldata, strategy_multiplier={"roll_high_252": 1.5}))
+    ba = next(i for i in boosted["ideas"] if i["symbol"] == "AAPL")
+    assert abs(ba["risk_amt"] - base_aapl["risk_amt"] * 1.5) < 0.5, \
+        (ba["risk_amt"], base_aapl["risk_amt"])
+    # a multiplier is re-clamped at the consumer — 3.0 can't escape the 1.5 band
+    clamped = draft(dict(ldata, strategy_multiplier={"roll_high_252": 3.0}))
+    ca = next(i for i in clamped["ideas"] if i["symbol"] == "AAPL")
+    assert abs(ca["risk_amt"] - base_aapl["risk_amt"] * 1.5) < 0.5, "clamped to 1.5x"
+    # a demoted strategy is forced unverified -> half-sized + INBOX-routed
+    dem = draft(dict(ldata, demoted={"roll_high_252": "DEMOTED"}))
+    da = next(i for i in dem["ideas"] if i["symbol"] == "AAPL")
+    assert da["verified"] is False and da.get("demoted"), da
+    _validation_review(dem, ldata)          # the review that half-sizes unverified
+    da = next(i for i in dem["ideas"] if i["symbol"] == "AAPL")
+    assert da.get("half_size"), "demoted -> half size after validation review"
+    # exit-param override reshapes the stop distance, still clamped to bounds
+    tuned = draft(dict(ldata, exit_params={"roll_high_252": {"atr_stop": 2.5,
+                                                             "r_multiple": 3.0}}))
+    ta = next(i for i in tuned["ideas"] if i["symbol"] == "AAPL")
+    assert abs(ta["entry"] - ta["stop"]) > abs(base_aapl["entry"] - base_aapl["stop"]), \
+        "wider ATR stop widens the stop distance"
 
     print(f"tradeplan self-test ✓  drafted {len(plan['ideas'])} ideas w/ ATR "
           f"stops+2R targets, 4-agent deliberation, half-size on unverified, "
