@@ -729,6 +729,14 @@
       grid-template-columns: repeat(2, 1fr);
       gap: 10px
     }
+    .grid4 {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px
+    }
+    tr.stale {
+      opacity: .5
+    }
 
     .stat {
       background: var(--bg1);
@@ -1652,10 +1660,20 @@
       try {
         // allSettled: one failing endpoint (e.g. a position that can't be quoted)
         // must never blank the rest of the terminal (agents, chart, book).
-        const [qs, acct, pos, ords, ag] = (await Promise.allSettled([
-          j("/api/quotes"), j("/api/account"), j("/api/positions"),
-          j("/api/orders"), j("/api/agents")])).map(r => r.status === "fulfilled" ? r.value : null);
-        if (qs) qs.forEach(q => { const o = S.quotes[q.symbol] || {}; o.last = q.last; o.prevClose = q.last - q.chg; o.spark = q.spark; S.quotes[q.symbol] = o });
+        // While the WebSocket is alive it already streams quotes+account every
+        // second, so we DON'T re-poll them here (that was the redundant 2s
+        // refetch). Positions/orders refresh on a 5s tier; agents/log/fills on
+        // a 20s tier — nothing that changes slowly is fetched every 2s.
+        const wsAlive = !!S._wsOk;
+        const core = wsAlive ? [Promise.resolve(null), Promise.resolve(null)]
+          : [j("/api/quotes"), j("/api/account")];
+        const due5 = !S._posTs || Date.now() - S._posTs > 5000;
+        if (due5) S._posTs = Date.now();
+        const posP = due5 ? [j("/api/positions"), j("/api/orders")]
+          : [Promise.resolve(null), Promise.resolve(null)];
+        const [qs, acct, pos, ords] = (await Promise.allSettled(
+          [...core, ...posP])).map(r => r.status === "fulfilled" ? r.value : null);
+        if (qs) qs.forEach(q => { const o = S.quotes[q.symbol] || {}; o.last = q.last; o.prevClose = q.last - q.chg; o.spark = q.spark; o.stale = q.stale; S.quotes[q.symbol] = o });
         if (acct) { Object.assign(S.account, acct); S.halted = !!acct.halted; }
         if (pos) {
           S.positions = pos.map(p => ({
@@ -1678,10 +1696,13 @@
           id: o.id, symbol: o.symbol, side: o.side, qty: o.qty,
           type: o.type, limit_price: o.limit_price, status: o.status, ts: o.ts
         }));
-        if (ag) { S.agents.master = ag.master; S.agents.list = ag.agents; }
-        const lg = await j("/api/agents/log?limit=80").catch(() => null);
-        if (lg) S.alog = lg.map(x => ({ ts: x.ts, agent: x.agent, level: x.level, message: x.message }));
-        const f = await j("/api/fills").catch(() => null); if (f) S.fills = f;
+        // agents / log / fills change slowly — a 20s tier, not every 2s
+        if (!S._agTs || Date.now() - S._agTs > 20000) {
+          S._agTs = Date.now();
+          j("/api/agents").then(ag => { if (ag) { S.agents.master = ag.master; S.agents.list = ag.agents; if (S.page === "agents") render(); } }).catch(() => { });
+          j("/api/agents/log?limit=80").then(lg => { if (lg) S.alog = lg.map(x => ({ ts: x.ts, agent: x.agent, level: x.level, message: x.message })); }).catch(() => { });
+          j("/api/fills").then(f => { if (f) S.fills = f; }).catch(() => { });
+        }
         if (!S._closedTs || Date.now() - S._closedTs > 12000) {
           S._closedTs = Date.now();
           j("/api/closed").then(c => { if (c) S.closed = c; if (S.page === "portfolio") render() }).catch(() => { });
@@ -2164,7 +2185,7 @@
     }
 
     /* ============================================================ views */
-    const TABS = [["markets", "MKT"], ["launch", "LAUNCH"], ["plan", "PLAN"], ["portfolio", "PORT"], ["risk", "RISK"], ["calendar", "CAL"], ["screen", "SCREEN"], ["alerts", "ALERTS"], ["inbox", "INBOX"], ["agents", "AGENTS"], ["strats", "STRAT"], ["universe", "UNIVERSE"], ["data", "DATA"], ["audit", "AUDIT"], ["journal", "JOURNAL"]];
+    const TABS = [["markets", "MKT"], ["launch", "LAUNCH"], ["plan", "PLAN"], ["portfolio", "PORT"], ["risk", "RISK"], ["perf", "PERF"], ["calendar", "CAL"], ["screen", "SCREEN"], ["alerts", "ALERTS"], ["inbox", "INBOX"], ["agents", "AGENTS"], ["strats", "STRAT"], ["universe", "UNIVERSE"], ["data", "DATA"], ["audit", "AUDIT"], ["journal", "JOURNAL"]];
     function nav(page, sym) {
       S.page = page; S.sym = sym ?? S.sym;
       location.hash = page === "security" ? `/sec/${S.sym}` : `/${page}`;
@@ -2697,7 +2718,7 @@
       <td><span class="pill ${long ? "up" : "dn"}">${long ? "LONG" : "SHORT"}</span></td>
       <td class="num">${fmt(Math.abs(p.qty), qd(p.qty))}</td>
       <td class="num">${fmt(p.avg_cost, pxd(p.symbol))}</td>
-      <td class="num">${fmt(last, pxd(p.symbol))}</td>
+      <td class="num" data-last>${fmt(last, pxd(p.symbol))}</td>
       <td class="num">${money(mv, 0)}</td>
       <td class="num ${cls(u)}" style="font-weight:700">${signed(u, 2)}</td>
       <td class="num ${cls(u)}">${pct(upct)}</td>
@@ -2883,13 +2904,25 @@
         riskPanels = `<div class="panel"><div class="pb mut">Book is flat — VaR, factor exposures, and attribution populate when positions are open.</div></div>`;
       }
 
-      return `
+      const govRow = (() => {
+        const Rg = S.riskgov;
+        if (!Rg || !Rg.multiplier) { pollPerf(); return ""; }
+        const m = Rg.multiplier, wk = (Rg.enforcement || {}).weekly_gate;
+        return `<div class="panel"><div class="pb" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <b>Risk governor</b>
+        <span class="chip ${m.value > 1 ? "open" : m.value < 1 ? "closed" : ""}">size ×${(m.value ?? 1).toFixed(2)}</span>
+        ${(m.reasons || []).slice(0, 2).map(r => `<span class="chip">${esc(r)}</span>`).join(" ")}
+        ${wk ? `<span class="chip closed">${esc(wk)}</span>` : ""}
+        <button data-nav="perf" class="mini" style="margin-left:auto">open PERF →</button>
+      </div></div>`;
+      })();
+      return govRow + `
   <div class="panel"><div class="ph">Risk engine · live limits</div><div class="pb grid3">
     <div class="stat"><div class="k">Gross leverage</div><div class="v num ${a.leverage > 1.5 ? "dn" : ""}">${fmt(a.leverage, 2)}×</div>
       <div class="bar" style="margin-top:6px"><i class="${a.leverage / LIMITS.max_gross_leverage > 0.8 ? "hot" : ""}" style="width:${Math.min(100, a.leverage / LIMITS.max_gross_leverage * 100) | 0}%"></i></div>
       <div class="s">cap ${LIMITS.max_gross_leverage}×</div></div>
     <div class="stat"><div class="k">Drawdown</div><div class="v num ${dd > 5 ? "dn" : ""}">${fmt(dd, 2)}%</div>
-      <div class="s">from peak ${money(S.peak, 0)}</div></div>
+      <div class="s">from peak ${money(a.peak_equity ?? S.peak, 0)}</div></div>
     <div class="stat"><div class="k">Order cap</div><div class="v num">${money(LIMITS.max_order_notional, 0)}</div><div class="s">per order notional</div></div>
     <div class="stat"><div class="k">Position cap</div><div class="v num">${money(LIMITS.max_position_notional, 0)}</div><div class="s">per symbol notional</div></div>
   </div></div>
@@ -3753,9 +3786,120 @@
     }
 
     /* ============================================================ render */
+    /* ============================================================ PERF view */
+    async function pollPerf() {
+      if (S.mode !== "live") return;
+      try {
+        const [L, R] = await Promise.allSettled([j("/api/learning"), j("/api/riskgov")]);
+        if (L.status === "fulfilled") S.learning = L.value;
+        if (R.status === "fulfilled") S.riskgov = R.value;
+        if (S.page === "perf") render();
+      } catch (e) { }
+    }
+    function drawEquityCurve(cv, pts) {
+      if (!cv) return;
+      const dpr = devicePixelRatio || 1, w = cv.clientWidth || 600, h = cv.clientHeight || 220;
+      cv.width = w * dpr; cv.height = h * dpr; const x = cv.getContext("2d"); x.setTransform(dpr, 0, 0, dpr, 0, 0);
+      x.clearRect(0, 0, w, h);
+      if (!pts || pts.length < 2) {
+        x.fillStyle = "#8a93a6"; x.font = "12px ui-monospace,monospace";
+        x.fillText("equity curve builds as the governor records points (≥2 needed)", 10, h / 2);
+        return;
+      }
+      const eq = pts.map(p => p.equity), mn = Math.min(...eq), mx = Math.max(...eq), sp = (mx - mn) || 1;
+      const X = i => i / (pts.length - 1) * (w - 8) + 4;
+      const Y = v => h - 6 - ((v - mn) / sp) * (h - 16);
+      // running peak line + drawdown shading between equity and its peak
+      let peak = -Infinity; const pk = eq.map(v => (peak = Math.max(peak, v)));
+      x.beginPath(); x.moveTo(X(0), Y(pk[0]));
+      pk.forEach((v, i) => x.lineTo(X(i), Y(v)));
+      for (let i = pts.length - 1; i >= 0; i--) x.lineTo(X(i), Y(eq[i]));
+      x.closePath(); x.fillStyle = "rgba(255,80,99,0.12)"; x.fill();
+      x.beginPath(); pk.forEach((v, i) => i ? x.lineTo(X(i), Y(v)) : x.moveTo(X(i), Y(v)));
+      x.strokeStyle = "#5b6472"; x.lineWidth = 1; x.setLineDash([4, 3]); x.stroke(); x.setLineDash([]);
+      x.beginPath(); eq.forEach((v, i) => i ? x.lineTo(X(i), Y(v)) : x.moveTo(X(i), Y(v)));
+      x.strokeStyle = "#27d17f"; x.lineWidth = 1.6; x.stroke();
+    }
+    function vPerf() {
+      if (S.mode !== "live") return `<div class="panel"><div class="pb mut">PERF is a live-only view — learning and the risk governor run on real outcomes.</div></div>`;
+      const R = S.riskgov, L = S.learning;
+      if (!R || !L) { pollPerf(); return `<div class="panel"><div class="pb mut">Loading learning + risk-governor telemetry…</div></div>`; }
+      const snap = R.snapshot || {}, mult = R.multiplier || { value: 1, components: {}, reasons: [] };
+      const c = mult.components || {}, pc = v => v == null ? "—" : (v * 100).toFixed(2) + "%";
+      const enf = R.enforcement || {};
+      const bar = (label, v, hi) => {
+        const w = Math.min(100, Math.max(0, (v / (hi || 1.5)) * 100));
+        return `<div class="stat"><div class="k">${label}</div><div class="v num">×${(v ?? 1).toFixed(2)}</div>
+          <div class="bar" style="margin-top:6px"><i class="${v < 1 ? "hot" : ""}" style="width:${w | 0}%"></i></div></div>`;
+      };
+      // 1) equity curve
+      let html = `<div class="panel"><div class="ph">Equity curve · real drawdown
+        <span class="right mut">peak ${money(snap.peak, 0)} · dd ${snap.drawdown != null ? (snap.drawdown * 100).toFixed(2) : "—"}%</span></div>
+        <div class="pb"><canvas id="eqcurve" style="width:100%;height:220px;display:block"></canvas></div>
+        <div class="note">Green = equity; dashed = running peak; red shading = drawdown from peak. From the persisted governor curve.</div></div>`;
+      // 2) risk governor
+      html += `<div class="panel"><div class="ph">Risk governor · adaptive size multiplier
+        <span class="right num ${mult.value > 1 ? "up" : mult.value < 1 ? "dn" : ""}">×${(mult.value ?? 1).toFixed(2)}</span></div>
+        <div class="pb grid4">
+          ${bar("Drawdown throttle", c.dd_throttle, 1)}
+          ${bar("Streak", c.streak, 1)}
+          ${bar("Vol scalar", c.vol_scalar, 1)}
+          ${bar("Edge bonus", c.edge_bonus, 1.5)}
+        </div>
+        <div class="pb grid4">
+          <div class="stat"><div class="k">Vol regime</div><div class="v">${esc(c.vol_regime || snap.vol_regime || "—")}</div></div>
+          <div class="stat"><div class="k">30d Sharpe</div><div class="v num">${snap.daily_sharpe_30d != null ? snap.daily_sharpe_30d.toFixed(2) : "—"}</div></div>
+          <div class="stat"><div class="k">Week change</div><div class="v num ${snap.week_change < 0 ? "dn" : "up"}">${snap.week_change != null ? (snap.week_change * 100).toFixed(2) + "%" : "—"}</div></div>
+          <div class="stat"><div class="k">Expectancy 30</div><div class="v num">${snap.trade_expectancy_30 != null ? (snap.trade_expectancy_30 * 100).toFixed(2) + "%" : "—"}</div></div>
+        </div>
+        <div class="pb">${(mult.reasons || []).map(r => `<span class="chip">${esc(r)}</span>`).join(" ")}
+          ${enf.weekly_gate ? `<span class="chip closed">${esc(enf.weekly_gate)}</span>` : ""}</div>
+        <div class="note">Multiplier = drawdown throttle × streak × vol × proven-edge bonus, clamped [0.25, 1.5]. The edge bonus is the only lever above 1.0 and cannot fire during a drawdown or losing streak.</div></div>`;
+      // 3) strategy scorecard
+      const sc = L.scorecard || {};
+      const traded = Object.entries(sc).filter(([, v]) => v.n > 0).sort((a, b) => b[1].n - a[1].n);
+      const pill = st => `<span class="chip ${st === "PROMOTED" ? "open" : st === "DEMOTED" ? "closed" : ""}">${st}</span>`;
+      html += `<div class="panel"><div class="ph">Strategy scorecard · live vs certified edge</div>
+        <table><thead><tr><th>Strategy</th><th>n</th><th>Win%</th><th>Live exp</th><th>Backtest</th><th>PF</th><th>Slip bps</th><th>Conf</th><th>Mult</th><th>State</th></tr></thead><tbody>
+        ${traded.length ? traded.map(([sid, v]) => `<tr><td><b>${esc(sid)}</b></td>
+          <td class="num">${v.n}</td><td class="num">${(v.win_rate * 100).toFixed(0)}%</td>
+          <td class="num ${v.expectancy >= 0 ? "up" : "dn"}">${(v.expectancy * 100).toFixed(2)}%</td>
+          <td class="num">${(((v.backtest || {}).test_exp) * 100 || 0).toFixed(2)}%</td>
+          <td class="num">${v.profit_factor != null ? v.profit_factor.toFixed(2) : "—"}</td>
+          <td class="num">${v.avg_slippage_bps != null ? v.avg_slippage_bps.toFixed(1) : "—"}</td>
+          <td class="num">${(v.confidence * 100).toFixed(2)}%</td>
+          <td class="num ${v.multiplier > 1 ? "up" : v.multiplier < 1 ? "dn" : ""}">×${v.multiplier.toFixed(2)}</td>
+          <td>${pill(v.state)}</td></tr>`).join("")
+          : `<tr><td colspan="10" class="mut">No live trades yet — sizing runs on the certified backtest prior (multiplier 1.0).</td></tr>`}
+        </tbody></table>
+        <div class="note">Confidence blends live expectancy toward the backtest prior (shrinkage k=30); the multiplier moves only past ±1 SE of the certified edge, clamped [0.25, 1.5].</div></div>`;
+      // 4) agent scorecard
+      const ag = L.agent_scores || [];
+      html += `<div class="panel"><div class="ph">Agent critique scorecard · was the flag predictive?</div>
+        <table><thead><tr><th>Agent</th><th>Flag</th><th>n flagged</th><th>Exp flagged</th><th>Exp unflagged</th><th>Verdict</th></tr></thead><tbody>
+        ${ag.length ? ag.map(a => `<tr><td>${esc(a.agent)}</td><td>${esc(a.flag)}</td>
+          <td class="num">${a.n_flagged}</td>
+          <td class="num ${a.exp_flagged >= 0 ? "up" : "dn"}">${(a.exp_flagged * 100).toFixed(2)}%</td>
+          <td class="num">${a.exp_unflagged != null ? (a.exp_unflagged * 100).toFixed(2) + "%" : "—"}</td>
+          <td><span class="chip ${a.verdict === "predictive" ? "open" : ""}">${esc(a.verdict)}</span></td></tr>`).join("")
+          : `<tr><td colspan="6" class="mut">No agent-flagged outcomes scored yet.</td></tr>`}
+        </tbody></table></div>`;
+      // 5) decision log
+      const dl = (L.decisions || []).slice(0, 20);
+      html += `<div class="panel"><div class="ph">Decision log · promote / demote / exit-tune</div>
+        <table><thead><tr><th>When</th><th>Strategy</th><th>Action</th><th>Reason</th></tr></thead><tbody>
+        ${dl.length ? dl.map(d => `<tr><td class="mut">${new Date(d.ts * 1000).toLocaleString()}</td>
+          <td><b>${esc(d.strategy)}</b></td>
+          <td><span class="chip ${d.action === "promote" ? "open" : d.action === "demote" ? "closed" : ""}">${esc(d.action)}</span></td>
+          <td class="mut">${esc(d.reason)}</td></tr>`).join("")
+          : `<tr><td colspan="4" class="mut">No learning decisions logged yet.</td></tr>`}
+        </tbody></table></div>`;
+      return html;
+    }
+
     const VIEWS = {
       markets: vMarkets, security: vSecurity, portfolio: vPortfolio,
-      risk: vRisk, agents: vAgents, strats: vStrats, universe: vUniverse, audit: vAudit, journal: vJournals, industry: vIndustry, options: vOptions, calendar: vCalendar, screen: vScreen, alerts: vAlerts, data: vData, launch: vLaunch, inbox: vInbox, plan: vPlan
+      risk: vRisk, perf: vPerf, agents: vAgents, strats: vStrats, universe: vUniverse, audit: vAudit, journal: vJournals, industry: vIndustry, options: vOptions, calendar: vCalendar, screen: vScreen, alerts: vAlerts, data: vData, launch: vLaunch, inbox: vInbox, plan: vPlan
     };
     function render(scroll) {
       // header
@@ -3774,7 +3918,9 @@
       $("#killbtn").textContent = S.halted ? "HALTED" : "KILL";
       // tabs
       const tabsHtml = TABS.map(([p, l]) => `<button data-nav="${p}" class="${S.page === p ? "on" : ""}">${l}</button>`).join("");
-      $("#tabs").innerHTML = tabsHtml; $("#rail").innerHTML = tabsHtml;
+      if (S._tabsHtml !== tabsHtml) {           // only touch the DOM when the active tab changed
+        $("#tabs").innerHTML = tabsHtml; $("#rail").innerHTML = tabsHtml; S._tabsHtml = tabsHtml;
+      }
       // page
       $("#view").innerHTML = (VIEWS[S.page] || vMarkets)();
       // post-render wiring
@@ -3782,6 +3928,10 @@
         const s = cv.dataset.spark, q = S.quotes[s];
         drawSpark(cv, q.spark, q.spark.at(-1) >= q.spark[0])
       });
+      if (S.page === "perf") {
+        drawEquityCurve($("#eqcurve"), (S.riskgov && S.riskgov.curve) || []);
+        if (!S._perfTs || Date.now() - S._perfTs > 30000) { S._perfTs = Date.now(); pollPerf(); }
+      }
       if (S.page === "industry") drawPie();
       if (S.page === "options") {
         drawSmiles(); drawPayoff();
@@ -3950,10 +4100,17 @@
           const tds = tr.querySelectorAll("td"); if (tds.length < 3) return;
           tds[1].textContent = fmt(q.last, pxd(s));
           const ch = chgOf(s); tds[2].textContent = pct(ch); tds[2].className = "num " + cls(ch);
+          tr.classList.toggle("stale", !!q.stale);   // dim symbols the venue stopped quoting
         });
         $$("canvas.spark").forEach(cv => {
           const s = cv.dataset.spark, q = S.quotes[s];
           drawSpark(cv, q.spark, q.spark.at(-1) >= q.spark[0])
+        });
+      }
+      if (S.page === "portfolio") {   // update position rows in place by symbol
+        $$("tr[data-sym]").forEach(tr => {
+          const s = tr.dataset.sym, q = S.quotes[s]; if (!q) return;
+          const el = tr.querySelector("[data-last]"); if (el) el.textContent = fmt(q.last, pxd(s));
         });
       }
       if (S.page === "security" && CH) drawChart(S.sym);
@@ -3977,11 +4134,24 @@
     /* ============================================================ tape */
     function tapeFill() {
       const inner = $("#tape-inner");
-      const mk = UNIVERSE.map(([s]) => {
-        const ch = chgOf(s);
-        return `<span class="tp" data-sym="${s}"><b>${s}</b><span class="num ${cls(ch)}">${fmt(S.quotes[s].last, pxd(s))} ${pct(ch, 1)}</span></span>`
-      }).join("");
-      inner.innerHTML = mk + mk;
+      const key = UNIVERSE.map(([s]) => s).join(",");
+      if (inner._tapeKey !== key) {            // symbol set changed -> build once
+        const mk = UNIVERSE.map(([s]) => {
+          const ch = chgOf(s);
+          return `<span class="tp" data-sym="${s}"><b>${s}</b><span class="num ${cls(ch)}">${fmt(S.quotes[s].last, pxd(s))} ${pct(ch, 1)}</span></span>`
+        }).join("");
+        inner.innerHTML = mk + mk; inner._tapeKey = key;
+        return;
+      }
+      // hot path (every WS tick): mutate the price/pct text + class deltas in
+      // place — no innerHTML rebuild. Both duplicated copies share data-sym.
+      inner.querySelectorAll(".tp[data-sym]").forEach(sp => {
+        const s = sp.dataset.sym, q = S.quotes[s]; if (!q) return;
+        const num = sp.querySelector(".num"); if (!num) return;
+        const ch = chgOf(s), t = `${fmt(q.last, pxd(s))} ${pct(ch, 1)}`, cl = "num " + cls(ch);
+        if (num.textContent !== t) num.textContent = t;
+        if (num.className !== cl) num.className = cl;
+      });
     }
     let tapeX = 0;
     function tapeAnim() {
@@ -4270,6 +4440,7 @@
         connectWS();                  // server-push quotes+account (falls back to polling)
         pollInbox(); setInterval(pollInbox, 20000);   // proposal inbox + tab badge
         pollPlan(); setInterval(pollPlan, 15000);     // daily plan + auto-trader status
+        setInterval(() => { if (S.page === "perf") pollPerf(); }, 30000);  // learning + risk telemetry
       }
     })();
   </script>
