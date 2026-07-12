@@ -38,13 +38,16 @@ def _env_flag(name: str, default=False) -> bool:
 
 class AutoTrader:
     def __init__(self, gateway, broker, vmap=None, log=None, notify=None,
-                 db_path=None):
+                 db_path=None, riskgov=None):
         self.gw = gateway
         self.broker = broker
         self.vmap = vmap or {}
         self.rmap = {v: k for k, v in self.vmap.items()}
         self.log = log or (lambda *a, **k: None)
         self.notify = notify or (lambda *a, **k: None)
+        # adaptive risk governor (optional): its weekly-loss gate blocks entries
+        # ON TOP OF the existing guardrails, never weakening them
+        self.riskgov = riskgov
         # execute_plan (entries) and monitor (exits) both mutate live orders and
         # run from MULTIPLE threads (the 30s monitor loop via to_thread, the PM
         # agent in the event loop, and endpoints). Serialize them so the same
@@ -204,9 +207,13 @@ class AutoTrader:
         self._set("orders:" + self._today(), self._orders_today() + 1)
 
     def _realized_today(self) -> float:
-        r = self.db.execute("SELECT COALESCE(SUM(realized),0) FROM managed WHERE "
-                            "status='closed' AND plan_date=?",
-                            (self._today(),)).fetchone()
+        # book P&L by the day the position CLOSED, not the day its plan was
+        # drafted — a position opened yesterday and closed today counts against
+        # today's daily-loss breaker (previously it leaked to yesterday).
+        r = self.db.execute(
+            "SELECT COALESCE(SUM(realized),0) FROM managed WHERE status='closed' "
+            "AND date(closed_ts,'unixepoch','localtime')=?",
+            (self._today(),)).fetchone()
         return float(r[0] or 0.0)
 
     def open_positions(self) -> list[dict]:
@@ -232,6 +239,13 @@ class AutoTrader:
                     "paper trading days proven — keep running on paper")
         if getattr(self.gw, "halted", False):
             return "kill switch active"
+        if self.riskgov is not None:
+            try:
+                gated = self.riskgov.entry_blocked()
+            except Exception:
+                gated = None
+            if gated:
+                return gated
         eq = 0.0
         try:
             eq = float(self.broker.get_account().get("equity") or 0)
@@ -293,6 +307,15 @@ class AutoTrader:
                                      + abs(p["qty"] * p["entry"]))
         managed_ospreads = {p["symbol"] for p in self.open_positions()
                             if p.get("kind") == "ospread"}
+        # CORRELATION-CLUSTER GATE: don't let the book stack a third correlated
+        # name across sessions. Count symbols already held (managed + venue book)
+        # in each cluster the plan carries; a cluster at its cap blocks new
+        # entries in it. Counted in ENGINE symbols so venue mapping lines up.
+        clusters = [set(c) for c in (plan.get("clusters") or [])]
+        held_syms = set(existing)
+        for vsym in book:
+            held_syms.add(self.rmap.get(vsym, vsym))
+        max_cluster = int(os.environ.get("QTSYS_AT_MAX_CLUSTER", "2"))
         for idea in plan.get("ideas", []):
             sym = idea["symbol"]
             # STANDALONE volatility / option-structure idea (a straddle, condor,
@@ -334,6 +357,18 @@ class AutoTrader:
                 skipped.append((sym, f"pending order already working for {vsym} "
                                 "— not double-entering before it fills"))
                 continue
+            if not is_increase:                     # correlation-cluster cap
+                blocked_cluster = None
+                for grp in clusters:
+                    if sym in grp and len(held_syms & grp) >= max_cluster:
+                        blocked_cluster = grp
+                        break
+                if blocked_cluster:
+                    skipped.append((sym, f"cluster cap: already hold "
+                                    f"{len(held_syms & blocked_cluster)} of "
+                                    f"{'+'.join(sorted(blocked_cluster))} "
+                                    f"(≥{max_cluster}) — not stacking correlated risk"))
+                    continue
             if self._orders_today() >= self.max_orders_day:
                 skipped.append((sym, "daily order cap")); continue
             if len(self.open_positions()) >= self.max_concurrent:
@@ -383,6 +418,8 @@ class AutoTrader:
             exposure[sym] = exposure.get(sym, 0.0) + want
             done += 1
             existing.add(sym)
+            held_syms.add(sym)                      # keep the cluster count live
+
             self.log("AutoTrader",
                      f"ENTERED {side.upper()} {idea['qty']} {sym} @~{idea['entry']} "
                      f"(stop {idea['stop']} / target {idea['target']})", "warn")
@@ -816,6 +853,25 @@ def _selftest():
     crow = at.db.execute("SELECT exit_reason FROM managed WHERE symbol='SPYV' "
                          "AND status='closed'").fetchone()
     assert crow and crow[0] == "target", crow
+
+    # ---- correlation-cluster gate (across the book, not just one draft) ----
+    at2 = AutoTrader(_FakeGW(), _FakeBroker(), db_path=tempfile.mktemp(suffix=".db"))
+    at2.set_enabled(True)
+    grp = ["AAA", "BBB", "CCC"]
+    cl_plan = {"date": at2._today(), "clusters": [grp], "ideas": [
+        {"symbol": s, "side": "LONG", "qty": 1, "entry": 100.0, "stop": 96.0,
+         "target": 108.0, "notional": 100.0, "verified": True} for s in grp]}
+    rcl = at2.execute_plan(cl_plan)
+    assert rcl["executed"] == 2, rcl          # 2 enter; the 3rd hits the cap
+    assert any("cluster cap" in why for _, why in rcl["skipped"]), rcl
+
+    # ---- risk-governor weekly gate blocks new entries (on top of guardrails) ----
+    class _Gate:
+        def entry_blocked(self):
+            return "weekly-loss gate active — new entries blocked"
+    at2.riskgov = _Gate()
+    assert at2.execute_plan(cl_plan)["blocked"].startswith("weekly-loss gate"), \
+        "risk governor weekly gate must block entries"
 
     print("autotrader self-test ✓  disarmed default, enter->TP profit->SL loss, "
           "gateway routed, per-symbol cap, DSR gate, live-without-flag refused, "

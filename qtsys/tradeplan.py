@@ -130,6 +130,11 @@ def draft(data: dict) -> dict:
     equity = data.get("equity") or 0.0
     posture = data.get("posture", "BALANCED")
     risk_pct = RISK_PCT.get(posture, 0.015)
+    # ADAPTIVE RISK GOVERNOR: a single book-level scalar (drawdown throttle ×
+    # streak × vol × proven-edge bonus) applied to the per-trade risk BEFORE the
+    # small-account floor, so the floor still lifts tiny books but a drawdown or
+    # vol spike cuts risk everywhere. Re-clamped here at the consumer.
+    risk_pct *= min(max(float(data.get("risk_multiplier", 1.0)), 0.25), 1.5)
     # SMALL-ACCOUNT GROWTH MODE: a percent of tiny equity is dust ($250 x 1.5%
     # = $3.75 risk -> unmovable positions). The server passes a $ risk floor
     # for small books; it lifts risk_pct so each trade risks at least that,
@@ -215,10 +220,14 @@ def draft(data: dict) -> dict:
             verified=False)                           # no backtest -> human call
 
     sized = [i for i in ideas if i.get("stop") and i.get("qty")]   # drop unsized
+    # carry correlation clusters (JSON-safe lists) so the executor can enforce
+    # the cluster cap against already-open positions, not just this draft
+    clusters = [sorted(list(c)) for c in data.get("clusters", []) if c]
     return {"date": str(datetime.date.today()), "posture": posture,
             "equity": equity, "risk_pct": risk_pct,
             "ideas": sized[:MAX_IDEAS], "critiques": [], "notes": "",
             "holds": holds, "status": "draft", "ts": time.time(),
+            "clusters": clusters,
             "unsized_skipped": len(ideas) - len(sized)}
 
 
@@ -511,6 +520,20 @@ def _selftest():
     ta = next(i for i in tuned["ideas"] if i["symbol"] == "AAPL")
     assert abs(ta["entry"] - ta["stop"]) > abs(base_aapl["entry"] - base_aapl["stop"]), \
         "wider ATR stop widens the stop distance"
+    # ---- adaptive risk-governor multiplier (book-level) ----
+    half = draft(dict(ldata, risk_multiplier=0.5))
+    ha = next(i for i in half["ideas"] if i["symbol"] == "AAPL")
+    assert abs(ha["risk_amt"] - base_aapl["risk_amt"] * 0.5) < 0.5, \
+        (ha["risk_amt"], base_aapl["risk_amt"])
+    assert half["risk_pct"] == RISK_PCT["BALANCED"] * 0.5, half["risk_pct"]
+    # a 1.5x book multiplier is still bounded by the per-order/leverage caps
+    up = draft(dict(data, risk_multiplier=1.5))       # capped data (notional 25k)
+    ua = next(i for i in up["ideas"] if i["symbol"] == "AAPL")
+    assert ua["notional"] <= 25_000 + 1, "risk multiplier can't breach the notional cap"
+    # re-clamped at the consumer: 3.0 can't escape the 1.5 band
+    over = draft(dict(ldata, risk_multiplier=3.0))
+    oa = next(i for i in over["ideas"] if i["symbol"] == "AAPL")
+    assert abs(oa["risk_amt"] - base_aapl["risk_amt"] * 1.5) < 0.5, "clamped to 1.5x"
 
     print(f"tradeplan self-test ✓  drafted {len(plan['ideas'])} ideas w/ ATR "
           f"stops+2R targets, 4-agent deliberation, half-size on unverified, "

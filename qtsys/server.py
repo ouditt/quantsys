@@ -277,11 +277,19 @@ async def boot() -> None:
     from .tradeplan import PlanStore
     from .autotrader import AutoTrader
     state["planstore"] = PlanStore()
+    _notify = lambda t, b="", p="normal": __import__(
+        "qtsys.notify", fromlist=["send"]).send(t, b, p)
+    # adaptive risk governor — persists the equity curve, computes real drawdown,
+    # and enforces the weekly-loss gate + max-drawdown halt on top of the
+    # existing daily-loss breaker and gateway checks (never weakening them).
+    from .riskgov import RiskGovernor
+    state["riskgov"] = RiskGovernor(
+        os.path.join(HERE, "riskgov.db"),
+        journal_db=os.path.join(HERE, "journal.db"),
+        log=daemon.log, notify=_notify)
     state["autotrader"] = AutoTrader(
         gw, broker, vmap=VENUE_SYMBOLS.get(venue) or {},
-        log=daemon.log,
-        notify=lambda t, b="", p="normal": __import__(
-            "qtsys.notify", fromlist=["send"]).send(t, b, p))
+        log=daemon.log, notify=_notify, riskgov=state["riskgov"])
     daemon.autotrader = state["autotrader"]
     daemon.planstore = state["planstore"]
     daemon.build_plan = lambda: _build_and_adopt_plan(execute=False)
@@ -365,6 +373,18 @@ async def _tick_loop() -> None:
                                 f"today's open {broker.day_open_equity:,.0f}", "normal")
                 except Exception:
                     pass
+        # adaptive risk governor: append the equity point (self-throttled to
+        # ≥60s) and enforce the weekly-loss gate + max-drawdown halt. Guarded so
+        # a governor hiccup can never stall the tick loop or the daily breaker.
+        rgov = state.get("riskgov")
+        if rgov is not None:
+            try:
+                eq = float((broker.get_account() or {}).get("equity") or 0)
+                if eq > 0:
+                    rgov.record_equity(eq)
+                    rgov.enforce(gw)
+            except Exception:
+                pass
         limit = float(os.environ.get("QTSYS_DAY_LOSS_LIMIT", "-0.05"))
         day = _day_change(broker)
         if not gw.halted and day is not None and day <= limit:
@@ -1170,6 +1190,17 @@ def account():
     a["day_change"] = round(dc, 4) if dc is not None else None
     a["day_loss_limit"] = float(os.environ.get("QTSYS_DAY_LOSS_LIMIT", "-0.05"))
     a["day_baseline"] = getattr(state["broker"], "day_open_equity", None)
+    # overlay the REAL drawdown from the persisted equity curve (the broker
+    # hardcodes 0.0); leave it untouched if the governor has no curve yet
+    rg = state.get("riskgov")
+    if rg is not None:
+        try:
+            snap = rg.snapshot()
+            if snap.get("peak"):
+                a["drawdown"] = snap["drawdown"]
+                a["peak_equity"] = snap["peak"]
+        except Exception:
+            pass
     return a
 
 
@@ -1506,6 +1537,15 @@ def _assemble_plan_data() -> dict:
         learn = learning.plan_inputs()
     except Exception:
         pass
+    # adaptive risk-governor book-level scalar (drawdown/streak/vol/edge). 1.0 on
+    # a fresh install → sizing unchanged.
+    risk_mult = 1.0
+    rg = state.get("riskgov")
+    if rg is not None:
+        try:
+            risk_mult = float(rg.multiplier()["value"])
+        except Exception:
+            pass
     eq = float(acct.get("equity") or 0)
     # small-account growth mode: floor the per-trade risk in $ so tiny books
     # size positions that can actually move the needle (mirrors the options
@@ -1528,6 +1568,7 @@ def _assemble_plan_data() -> dict:
         "strategy_multiplier": learn.get("strategy_multiplier", {}),
         "demoted": learn.get("demoted", {}),
         "exit_params": learn.get("exit_params", {}),
+        "risk_multiplier": risk_mult,
         "fundamentals": lambda s: __import__("qtsys.intel", fromlist=["fundamentals"])
         .fundamentals(s, _clsname(s) or "Equity"),
         "orderbook": getattr(state["broker"], "crypto_orderbook", None),
@@ -1893,6 +1934,38 @@ async def learning_get():
     except Exception as e:
         return {"scorecard": {}, "decisions": [], "exit_params": {},
                 "agent_scores": [], "error": f"{type(e).__name__}: {e}"}
+
+
+@app.get("/api/riskgov")
+async def riskgov_get():
+    """Adaptive risk governor: downsampled equity curve, live snapshot (real
+    drawdown/week/Sharpe/expectancy/vol regime), the bounded size multiplier
+    with its components + reasons, the change log, and enforcement flags."""
+    rg = state.get("riskgov")
+    if rg is None:
+        return {"snapshot": {}, "multiplier": {"value": 1.0}, "curve": [],
+                "gov_log": [], "enforcement": {}}
+
+    def _build():
+        curve = rg._curve()
+        if len(curve) > 400:                      # downsample for the chart
+            step = len(curve) // 400 + 1
+            curve = curve[::step]
+        snap = rg.snapshot()
+        return {"snapshot": snap,
+                "multiplier": rg.multiplier(),
+                "curve": [{"ts": ts, "equity": e} for ts, e in curve],
+                "gov_log": rg.gov_log(50),
+                "enforcement": {"weekly_gate": rg.entry_blocked(),
+                                "max_drawdown": MAX_DRAWDOWN,
+                                "weekly_limit": WEEKLY_GATE}}
+    try:
+        from .riskgov import MAX_DRAWDOWN, WEEKLY_GATE
+        return await asyncio.to_thread(_build)
+    except Exception as e:
+        return {"snapshot": {}, "multiplier": {"value": 1.0}, "curve": [],
+                "gov_log": [], "enforcement": {},
+                "error": f"{type(e).__name__}: {e}"}
 
 
 @app.post("/api/plan/build")
