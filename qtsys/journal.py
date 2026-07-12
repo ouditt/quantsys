@@ -32,7 +32,10 @@ BREACH_CODES = {"NONE": "no breach", "SIZE": "size differed from sizing.py outpu
 
 class Journal:
     def __init__(self, db_path: str | None = None):
-        self.db = sqlite3.connect(db_path or os.path.join(HERE, "journal.db"))
+        self.db = sqlite3.connect(db_path or os.path.join(HERE, "journal.db"),
+                                  check_same_thread=False)
+        self.db.execute("PRAGMA busy_timeout=5000")
+        self.db.execute("PRAGMA journal_mode=WAL")
         cols = ", ".join(f"{c} TEXT" for c in FIELDS_BEFORE + FIELDS_DURING + FIELDS_AFTER)
         self.db.execute(f"CREATE TABLE IF NOT EXISTS trades (ts REAL, {cols})")
         for c in ("mfe", "mae"):                       # migrate older journals

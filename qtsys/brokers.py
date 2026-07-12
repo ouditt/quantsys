@@ -437,6 +437,37 @@ class AlpacaBroker(Broker):
                 self._req["last"](symbol_or_symbols=symbol))
         return float(t[symbol].price)
 
+    def get_quotes(self, symbols) -> dict:
+        """BATCHED latest-trade quotes — one equity request + one crypto request
+        (Alpaca accepts symbol LISTS), so the tick loop makes ≤2 venue calls per
+        cycle instead of one per symbol. Options are skipped (per-symbol chains).
+        Returns {symbol: price} for whatever resolved; the caller falls back
+        per-symbol for anything missing."""
+        out: dict = {}
+        eq = [s for s in symbols if "/" not in s and not _is_option(s)]
+        cx = [s for s in symbols if "/" in s]
+        if eq:
+            try:
+                t = self.d.get_stock_latest_trade(
+                    self._req["last"](symbol_or_symbols=eq))
+                for s in eq:
+                    v = t.get(s) if hasattr(t, "get") else None
+                    if v is not None:
+                        out[s] = float(v.price)
+            except Exception:
+                pass
+        if cx:
+            try:
+                t = self.dc.get_crypto_latest_trade(
+                    self._req["last_crypto"](symbol_or_symbols=cx))
+                for s in cx:
+                    v = t.get(s) if hasattr(t, "get") else None
+                    if v is not None:
+                        out[s] = float(v.price)
+            except Exception:
+                pass
+        return out
+
     def option_spread_order(self, legs: list[dict], contracts: int,
                             limit_price: float, close: bool = False) -> dict:
         """Multi-leg (MLEG) options order — all legs fill together or not at

@@ -270,7 +270,9 @@ async def boot() -> None:
                 if px:
                     out[sym] = out.get(sym, 0.0) + p.qty * px / eq
             return {k: round(v, 4) for k, v in out.items() if abs(v) > 1e-4}
-        except Exception:
+        except Exception as e:
+            from . import errlog
+            errlog.report("live_weights", e)
             return {}
     daemon.context["weights"] = _live_weights
     # daily trade plan + guarded auto-execution engine
@@ -327,26 +329,63 @@ async def _tick_loop() -> None:
     """LIVE quotes only. Every cycle, poll the venue for a fresh price on each
     tradable symbol; symbols the venue doesn't serve fall back to their latest
     REAL recorded close (marked with its date). No replay, no simulated tape."""
+    from . import errlog
     broker = state["broker"]
     dead: set[str] = set()          # symbols this venue has refused to quote
     while True:
         q = state["daemon"].context["quotes"]
+        vmap = state.get("vmap")
+        now = time.time()
+        # BATCHED venue poll: one equity + one crypto call for the whole tradable
+        # set (≤2 venue round-trips/cycle) instead of one call per symbol. Falls
+        # back to per-symbol gather for brokers without get_quotes, and any
+        # symbol the batch didn't resolve keeps its latest REAL close.
+        live_syms = [s for s in state["hist"]
+                     if s in TRADABLE and (vmap is None or vmap.get(s))
+                     and s not in dead]
+        vsyms = [(vmap.get(s) if vmap else s) for s in live_syms]
+        batch: dict = {}
+        if vsyms and hasattr(broker, "get_quotes"):
+            try:
+                vb = await asyncio.wait_for(
+                    asyncio.to_thread(broker.get_quotes, vsyms), 2.5)
+                for s, vs in zip(live_syms, vsyms):
+                    if vs in vb and vb[vs] == vb[vs]:
+                        batch[s] = vb[vs]
+            except Exception as e:
+                errlog.report("tick:get_quotes", e, state["daemon"].log)
+        elif vsyms:                                   # broker without batching
+            try:
+                got = await asyncio.wait_for(asyncio.gather(*[
+                    asyncio.to_thread(broker.get_quote, vs) for vs in vsyms],
+                    return_exceptions=True), 3.0)
+                for s, p in zip(live_syms, got):
+                    if isinstance(p, (int, float)) and p == p:
+                        batch[s] = p
+            except Exception as e:
+                errlog.report("tick:gather_quotes", e, state["daemon"].log)
         for sym, bars in state["hist"].items():
             last_close, prev_close = bars[-1]["c"], bars[-2]["c"]
             price, asof = None, bars[-1]["t"]
-            vmap = state.get("vmap")
             vsym = sym if vmap is None else vmap.get(sym)
-            if sym in TRADABLE and vsym and sym not in dead:
+            if sym in batch:
+                price, asof = batch[sym], "live"
+            elif sym in TRADABLE and vsym and sym not in dead:
+                # batch missed it — try once per-symbol; a hard failure marks it
+                # dead so the batch stops carrying a symbol the venue won't serve
                 try:
-                    p = await asyncio.to_thread(broker.get_quote, vsym)
+                    p = await asyncio.wait_for(
+                        asyncio.to_thread(broker.get_quote, vsym), 2.0)
                     if p and not math.isnan(p):
                         price, asof = p, "live"
-                except Exception:
-                    dead.add(sym)            # venue doesn't serve this symbol
+                except Exception as e:
+                    dead.add(sym)
+                    errlog.report("tick:quote:" + sym, e)
             if price is None:
                 price = last_close
             q[sym] = {"last": price,
-                      "chg_pct": (price / prev_close - 1) * 100, "asof": asof}
+                      "chg_pct": (price / prev_close - 1) * 100, "asof": asof,
+                      "ts": now if asof == "live" else None}
         # deterministic daily-loss circuit breaker, measured against the real
         # day baseline (prev-day close). Threshold is operator-tunable via
         # QTSYS_DAY_LOSS_LIMIT (default -0.05); re-baselines each new calendar
@@ -410,9 +449,12 @@ def _quote_row(sym: str) -> dict:
     live = state["daemon"].context["quotes"].get(sym, {})
     last = live.get("last", bars[-1]["c"])
     prev = bars[-2]["c"]
+    qts = live.get("ts")
+    stale = bool(live.get("asof") == "live" and qts and (time.time() - qts) > 15)
     return {"symbol": sym, "name": name, "cls": cls, "last": last,
             "chg": last - prev, "chg_pct": (last / prev - 1) * 100,
             "asof": live.get("asof", bars[-1]["t"]), "tradable": sym in TRADABLE,
+            "ts": qts, "stale": stale,
             "spark": [b["c"] for b in bars[-40:]]}
 
 
@@ -422,11 +464,42 @@ def _tracking() -> dict:
 
 
 @app.get("/api/health")
-def health(): return {"ok": True, "mode": "live",
-                      "venue": state.get("venue", "?"),
-                      "posture": state.get("posture", "BALANCED"),
-                      "note": "live venue quotes and fills; no simulation",
-                      "ts": time.time()}
+def health():
+    from . import errlog
+    return {"ok": True, "mode": "live",
+            "venue": state.get("venue", "?"),
+            "posture": state.get("posture", "BALANCED"),
+            "note": "live venue quotes and fills; no simulation",
+            "errors": errlog.stats(), "error_total": errlog.total(),
+            "ts": time.time()}
+
+
+@app.get("/api/errors")
+def errors_get():
+    """Running tally of swallowed hot-path failures (counted, not lost) so a
+    stuck loop is visible. Empty = clean."""
+    from . import errlog
+    return {"errors": errlog.stats(), "total": errlog.total()}
+
+
+async def _degrade(key: str, fn, timeout: float = 20.0):
+    """Run a blocking builder in a thread under a hard timeout; cache the last
+    good result and degrade to it (flagged `stale`) on timeout/error, so a slow
+    upstream feed makes an endpoint return stale data instead of hanging the
+    request. Falls back to {"error":"timeout","stale":true} with no cache yet."""
+    from . import errlog
+    cache = state.setdefault("_lastgood", {})
+    try:
+        res = await asyncio.wait_for(asyncio.to_thread(fn), timeout)
+        cache[key] = res
+        return res
+    except Exception as e:
+        errlog.report("endpoint:" + key, e,
+                      state.get("daemon").log if state.get("daemon") else None)
+        if key in cache:
+            good = cache[key]
+            return {**good, "stale": True} if isinstance(good, dict) else good
+        return {"error": "timeout", "stale": True}
 
 
 @app.get("/api/quotes")
@@ -454,15 +527,17 @@ async def ws_stream(ws: WebSocket):
                     payload["account"] = await asyncio.to_thread(
                         lambda: {**state["broker"].get_account(),
                                  "halted": state["gw"].halted})
-                except Exception:
-                    pass
+                except Exception as e:
+                    from . import errlog
+                    errlog.report("ws:account", e)
             acct_i += 1
             await ws.send_json(payload)
             await asyncio.sleep(1)
     except WebSocketDisconnect:
         pass
-    except Exception:
-        pass
+    except Exception as e:
+        from . import errlog
+        errlog.report("ws:stream", e)
 
 
 @app.get("/api/history/{sym}")
@@ -632,10 +707,12 @@ async def _alerts_loop():
                     try:
                         from . import notify
                         notify.send(f"QTSYS alert · {a['symbol']}", msg, "high")
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+                    except Exception as e:
+                        from . import errlog
+                        errlog.report("alerts:notify", e)
+        except Exception as e:
+            from . import errlog
+            errlog.report("alerts:loop", e, state["daemon"].log)
         await asyncio.sleep(8)
 
 
@@ -791,8 +868,11 @@ async def data_api(symbols: str, fields: str = "last,chg_pct", format: str = "js
     flds = [f.strip() for f in fields.split(",") if f.strip() and f.strip() in _FIELDS]
     if not syms or not flds:
         raise HTTPException(400, "need symbols and valid fields (see /api/data/fields)")
-    rows = await asyncio.to_thread(
-        lambda: [dict(symbol=s, **_data_row(s, flds)) for s in syms])
+    rows = await _degrade(
+        "data:" + ",".join(sorted(syms)[:8]),
+        lambda: [dict(symbol=s, **_data_row(s, flds)) for s in syms], 20.0)
+    if isinstance(rows, dict):                    # degraded to {"error":...}
+        return {"fields": flds, "rows": [], **rows}
     if format == "csv":
         import csv
         import io
@@ -809,9 +889,18 @@ async def data_api(symbols: str, fields: str = "last,chg_pct", format: str = "js
 @app.get("/api/screen")
 async def screen():
     """Fundamental screener universe: sector constituents + your book +
-    watchlist, each enriched with fundamentals (yfinance) and the last daily
-    scan's technicals. Client filters/sorts. Pre-warmed on boot for speed."""
-    return {"rows": await asyncio.to_thread(_screen_rows, state["broker"])}
+    watchlist, enriched with fundamentals + the last scan's technicals. Served
+    from a served snapshot refreshed every 15 min (the fan-out + first fetch is
+    what was slow), so this returns instantly with a `stale` flag; builds
+    on-demand once if the cache is cold."""
+    cache = state.get("screen_cache")
+    if not cache or not cache.get("rows"):
+        rows = await asyncio.to_thread(_screen_rows, state["broker"])
+        cache = {"rows": rows, "asof": time.time()}
+        state["screen_cache"] = cache
+    age = time.time() - (cache.get("asof") or 0)
+    return {"rows": cache["rows"], "asof": cache.get("asof"),
+            "stale": age > 1800}          # >30 min old (refresh loop runs at 15)
 
 
 def _screen_rows(broker) -> list[dict]:
@@ -868,10 +957,12 @@ async def calendar():
     syms.update(v for v in (state.get("vmap") or {}).values() if "/" not in v)
     for members in sectors.CONSTITUENTS.values():
         syms.update(members[:4])                 # a few bellwethers per sector
-    econ = await asyncio.to_thread(calendars.economic)
-    corp = await asyncio.to_thread(calendars.corporate, list(syms))
-    return {"economic": econ, "earnings": corp.get("earnings", []),
-            "dividends": corp.get("dividends", [])}
+    def _cal():
+        econ = calendars.economic()
+        corp = calendars.corporate(list(syms))
+        return {"economic": econ, "earnings": corp.get("earnings", []),
+                "dividends": corp.get("dividends", [])}
+    return await _degrade("calendar", _cal, 20.0)
 
 
 @app.get("/api/options/{sym}")
@@ -881,7 +972,8 @@ async def options_chain(sym: str, exp: str = ""):
     broker = state["broker"]
     if not hasattr(broker, "option_chain"):
         raise HTTPException(400, "options need an Alpaca venue")
-    return await asyncio.to_thread(_build_chain, broker, sym.upper(), exp)
+    return await _degrade("options:" + sym.upper() + ":" + exp,
+                          lambda: _build_chain(broker, sym.upper(), exp), 20.0)
 
 
 def _build_chain(broker, sym, exp) -> dict:
@@ -940,7 +1032,8 @@ async def industry(sym: str):
     """Sector of `sym` + its constituents, each with LIVE % change (computed in
     Python from Alpaca snapshots) and market-cap weight; plus the sector's
     market-cap-weighted daily change."""
-    return await asyncio.to_thread(_build_industry, state["broker"], sym)
+    return await _degrade("industry:" + sym.upper(),
+                          lambda: _build_industry(state["broker"], sym), 20.0)
 
 
 def _build_industry(broker, sym) -> dict:
@@ -1377,13 +1470,18 @@ async def universe_scan(cap: int = 3000, tf: str = "1Day"):
 
 
 async def _prewarm_screener():
-    """Pre-fetch the screener universe's fundamentals so the SCREEN tab is
-    instant when first opened."""
+    """Keep the SCREEN snapshot warm: refresh state["screen_cache"] on boot and
+    every 15 min so /api/screen returns instantly instead of fanning out on the
+    request path."""
+    from . import errlog
     await asyncio.sleep(20)
-    try:
-        await asyncio.to_thread(_screen_rows, state["broker"])
-    except Exception:
-        pass
+    while True:
+        try:
+            rows = await asyncio.to_thread(_screen_rows, state["broker"])
+            state["screen_cache"] = {"rows": rows, "asof": time.time()}
+        except Exception as e:
+            errlog.report("screen_cache_refresh", e, state["daemon"].log)
+        await asyncio.sleep(900)
 
 
 async def _daily_scan_loop():
@@ -1905,8 +2003,9 @@ async def _autotrader_loop():
             at = state.get("autotrader")
             if at and at.enabled:
                 await asyncio.to_thread(at.monitor)
-        except Exception:
-            pass
+        except Exception as e:
+            from . import errlog
+            errlog.report("autotrader:monitor", e, state["daemon"].log)
         await asyncio.sleep(30)
 
 
