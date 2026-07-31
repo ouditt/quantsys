@@ -10,6 +10,8 @@ venv/
 
 # runtime state (agent logs, posture kv) — regenerated on boot
 *.db
+*.db-shm
+*.db-wal
 
 # universe scan runtime data (bars cache, ML selector store/model)
 qtsys/universe_cache/
